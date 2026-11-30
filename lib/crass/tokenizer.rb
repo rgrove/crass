@@ -122,9 +122,9 @@ module Crass
           @s.consume
           create_token(:substring_match)
 
-        # Non-standard: Preserve the IE * hack.
+        # Non-standard: Preserve the IE * hack. The `*` is included in the
+        # token's raw text but not in its value.
         elsif @options[:preserve_hacks] && @s.peek =~ RE_NAME_START
-          @s.reconsume
           consume_ident
 
         else
@@ -384,10 +384,6 @@ module Crass
 
         if valid_escape?(char + @s.peek)
           result << consume_escaped
-
-        # Non-standard: IE * hack
-        elsif char == '*' && @options[:preserve_hacks]
-          result << @s.consume
 
         else
           @s.reconsume

@@ -306,5 +306,27 @@ describe 'Crass::Parser' do
           {:node=>:colon, :pos=>11, :raw=>":"}]}
       ], tree)
     end
+
+    it 'should preserve a leading IE * hack in a property name when :preserve_hacks is true' do
+      tree = parse("*zoom:1", :preserve_hacks => true)
+
+      assert_equal(1, tree.size)
+      assert_equal("zoom", tree[0][:name])
+      assert_equal("*zoom", tree[0][:tokens][0][:raw])
+    end
+
+    it 'should not consume a delimiter that follows a `*` in a name when :preserve_hacks is true' do
+      tree = parse("color:red*;position:fixed", :preserve_hacks => true)
+
+      assert_equal(["color", "position"],
+        tree.select { |n| n[:node] == :property }.map { |n| n[:name] })
+    end
+
+    it 'should not consume a quote that follows a `*` in a name when :preserve_hacks is true' do
+      tree = parse(%[color:red*"a";position:fixed;"b"], :preserve_hacks => true)
+
+      assert_equal(["color", "position"],
+        tree.select { |n| n[:node] == :property }.map { |n| n[:name] })
+    end
   end
 end

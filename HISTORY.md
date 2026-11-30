@@ -1,5 +1,11 @@
 # Crass Changelog
 
+## 1.0.9 (unreleased)
+
+### Security
+
+- Moderate: Fixed a tokenizer bug in which, with the `:preserve_hacks` option enabled, a `*` inside a name caused Crass to tokenize CSS differently than a browser would. CSS sanitizers built on Crass that enable `:preserve_hacks` could be tricked into passing through CSS that a browser would then apply. (GHSA-cpc4-vxpc-8mf7)
+
 ## 1.0.8 (2026-10-21)
 
 ### Security
