@@ -19,6 +19,10 @@ module Crass
   #     such as the IE "*" hack will be preserved even though they violate
   #     CSS 3 syntax rules.
   #
+  #   * **:unicode_ranges** - If `true`, `U+` or `u+` followed by a hex digit
+  #     or `?` will be tokenized as a `:unicode_range` token. See
+  #     {Tokenizer#initialize}.
+  #
   def self.parse(input, options = {})
     Parser.parse_stylesheet(input, options)
   end

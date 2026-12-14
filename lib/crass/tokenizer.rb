@@ -59,6 +59,14 @@ module Crass
     #     such as the IE "*" hack will be preserved even though they violate
     #     CSS 3 syntax rules.
     #
+    #   * **:unicode_ranges** - If `true`, `U+` or `u+` followed by a hex digit
+    #     or `?` will be tokenized as a `:unicode_range` token. Browsers only do
+    #     this when parsing the value of an `@font-face` rule's `unicode-range`
+    #     descriptor, so only enable this when parsing such a value on its own;
+    #     otherwise Crass will tokenize CSS differently than browsers. When
+    #     this is disabled, `U+` or `u+` is tokenized as an ident followed by
+    #     other tokens.
+    #
     def initialize(input, options = {})
       @s       = Scanner.new(preprocess(input))
       @options = options
@@ -224,7 +232,7 @@ module Crass
         create_token(:'}')
 
       when :U, :u
-        if @s.peek(2) =~ RE_UNICODE_RANGE_START
+        if @options[:unicode_ranges] && @s.peek(2) =~ RE_UNICODE_RANGE_START
           @s.consume
           consume_unicode_range
         else
@@ -499,9 +507,10 @@ module Crass
     end
 
     # Consumes a Unicode range token and returns it. Assumes the initial "u+" or
-    # "U+" has already been consumed.
+    # "U+" has already been consumed. This is only used when the
+    # `:unicode_ranges` option is enabled.
     #
-    # 4.3.7. https://www.w3.org/TR/2013/WD-css-syntax-3-20130919/#consume-a-unicode-range-token
+    # 4.3.14. https://drafts.csswg.org/css-syntax/#consume-unicode-range-token
     def consume_unicode_range
       value = @s.scan(RE_HEX) || String.new
 

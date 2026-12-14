@@ -89,11 +89,22 @@ describe 'Serialization' do
       '@media/**/screen{}',
       '</**/!--a{} <!/**/--b{} --/**/>c{}',
       'a{x:U+0/**/?;y:U/**/+abc;z:U+/**/abc;w:U+ff/**/(x);v:u+/**/.5;t:U+123456e3/**/%}',
+      '@font-face{unicode-range:U+4/**/??,U+0/**/-7F,U+0u/**/+a,U+000000-000001U+4/**/??}',
+      '@font-face{unicode-range:\\75+4/**/??,\\0055 +4/**/??,\\u+0/**/-7F,\\75/**/+4??}',
       'u+abcdef1/**/-{color:red}',
       'a{--x:u+a-/**/(x)}'
     ].each do |css|
       assert_equal(css, CP.stringify(Crass.parse(css)))
       assert_equal(css, CP.stringify(Crass.parse(css, :preserve_comments => true)))
+    end
+
+    [
+      'a{x:U+0/**/?;y:U/**/+abc;z:U+/**/abc;w:U+ff/**/(x);v:u+/**/.5;t:U+123456e3/**/%}',
+      'u+abcdef1/**/-{color:red}',
+      'a{--x:u+a-/**/(x)}'
+    ].each do |css|
+      assert_equal(css, CP.stringify(Crass.parse(css, :unicode_ranges => true)))
+      assert_equal(css, CP.stringify(Crass.parse(css, :preserve_comments => true, :unicode_ranges => true)))
     end
   end
 
@@ -113,9 +124,11 @@ describe 'Serialization' do
       'a:nth-child(2n+1),b:nth-child(-n+3){margin:1+2 ..5}',
       'a{--x:<!note;--y:1\78(foo);--z:#\61(b);--w:U+ff(x) u+-5}',
       'u+button,button+u{margin:0}',
-      'a{--x:u+a-(x)}'
+      'a{--x:u+a-(x)}',
+      '[title="blue"]+a{content:"blue"}body{color:blue}'
     ].each do |css|
       assert_equal(css, CP.stringify(Crass.parse(css)))
+      assert_equal(css, CP.stringify(Crass.parse(css, :unicode_ranges => true)))
     end
   end
 
@@ -140,6 +153,14 @@ describe 'Serialization' do
     tokens = CT.tokenize('!5')
     tokens[0][:raw] = '.'
     assert_equal('./**/5', CP.stringify(tokens))
+
+    tokens = CT.tokenize('U!ABC', :unicode_ranges => true)
+    tokens[1][:raw] = '+'
+    assert_equal('U/**/+ABC', CP.stringify(tokens))
+
+    tokens = CT.tokenize('U+4!')
+    tokens[-1][:raw] = '?'
+    assert_equal('U+4/**/?', CP.stringify(tokens))
   end
 
   it "should separate adjacent tokens from different inputs that would fuse" do

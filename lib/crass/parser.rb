@@ -56,13 +56,15 @@ module Crass
       # The ident `--` followed by `>` would be tokenized as `-->`.
       :dashdash   => (IDENT_LIKE_FUSING_KINDS + ['(', '>']).freeze,
 
-      # Browsers tokenize a Unicode range like `U+0-7F` as an ident followed by
-      # numbers and dimensions. Crass would also tokenize a following `?` as
-      # part of the range.
+      # A Unicode range (see the `:unicode_ranges` option) like `U+0-7F` is
+      # tokenized as an ident followed by numbers and dimensions when ranges
+      # aren't allowed, and a following `?` could become part of the range when
+      # they are.
       :unicode_range => (IDENT_LIKE_FUSING_KINDS + ['%', '(', '?']).freeze,
 
-      # Crass tokenizes `U+` or `u+` followed by a hex digit or `?` as a
-      # Unicode range. See {stringify_token} for the `u+` kind.
+      # `U+` or `u+` followed by a hex digit or `?` is tokenized as a Unicode
+      # range when ranges are allowed, as when browsers parse a `unicode-range`
+      # descriptor. See {stringify_token} for the `u+` kind.
       'u'  => (IDENT_LIKE_FUSING_KINDS + ['(', '+']).freeze,
       'u+' => [:dimension, :function, :ident, :number, :percentage, '?'].freeze,
 
@@ -97,6 +99,13 @@ module Crass
     #
     # https://drafts.csswg.org/css-syntax/#ident-code-point
     RE_NAME_CODE_POINT = /[-0-9A-Z_a-z\u00b7\u00c0-\u00d6\u00d8-\u00f6\u00f8-\u037d\u037f-\u1fff\u200c\u200d\u203f\u2040\u2070-\u218f\u2c00-\u2fef\u3001-\ud7ff\uf900-\ufdcf\ufdf0-\ufffd\u{10000}-\u{10ffff}]/
+
+    # Matches a `u`, possibly escaped. Firefox accepts an escaped `u` at the
+    # start of a Unicode range in a `unicode-range` descriptor.
+    RE_U = /(?:[Uu]|\\[Uu]|\\0{0,4}[57]5[ \t\n]?)/
+
+    # Matches the end of a string that could be the start of a Unicode range.
+    RE_UNICODE_RANGE_PREFIX = /#{RE_U}(?=\+|\z)[-+?0-9A-Fa-f]*\z/
 
     # Maps token types to their kinds (see {token_kinds}) when they don't depend
     # on anything other than the type.
@@ -199,6 +208,10 @@ module Crass
     # originally followed it was removed. This ensures that the CSS string is
     # tokenized the same way as the serialized tokens. For example,
     # `u/**/rl(x)` won't be serialized as the URL `url(x)`.
+    #
+    # Whether two tokens were adjacent is determined by their `:pos` and `:raw`
+    # properties, so if you change a token's `:raw` text, also remove its
+    # `:pos`.
     #
     # One exception: a `url(` function token is only tokenized as a function
     # when it's followed by a quoted string, so if that string is removed (as
@@ -315,6 +328,49 @@ module Crass
       escaped
     end
 
+    # Returns `true` if _text_ would be tokenized as part of a Unicode range
+    # that starts in the text at the end of _string_ when Unicode ranges are
+    # allowed, as when browsers parse a `unicode-range` descriptor.
+    def self.range_fuses?(string, text)
+      # A Unicode range is at most 15 characters long (like `U+000000-10FFFF`),
+      # and 64 bytes is enough for 15 characters in any encoding. The bytes are
+      # copied individually because a substring could share _string_'s buffer,
+      # which would then be copied in full the next time _string_ is appended
+      # to.
+      tail = String.new
+
+      ((string.bytesize > 64 ? string.bytesize - 64 : 0)...string.bytesize).each do |index|
+        tail << string.getbyte(index)
+      end
+
+      tail = utf8(tail.force_encoding(string.encoding))
+      tail = tail[-15, 15] if tail.length > 15
+
+      # A Unicode range that includes the start of _text_ would have to start
+      # with the last `u` in _tail_, followed only by characters that can be
+      # part of a Unicode range.
+      return false unless (match = RE_UNICODE_RANGE_PREFIX.match(tail))
+
+      # Crass only tokenizes a Unicode range that starts with a literal `u`.
+      prefix    = match[0].sub(/\A#{RE_U}/, 'U'.freeze)
+      tokenizer = Tokenizer.new(prefix + text, :preserve_comments => true,
+        :unicode_ranges => true)
+
+      length = 0
+      token  = nil
+
+      while length < prefix.length && (token = tokenizer.consume)
+        length += token[:raw].length
+      end
+
+      return true if length != prefix.length
+
+      # A `u` followed by a `+` could start a Unicode range with whatever
+      # follows the `+`.
+      text.start_with?('+'.freeze) && !!token &&
+        (token[:raw] == 'u'.freeze || token[:raw] == 'U'.freeze)
+    end
+
     # Returns the String that `string << value` would append to _string_.
     def self.string_for(string, value)
       if value.is_a?(String)
@@ -411,6 +467,13 @@ module Crass
       previous = state[:kind]
       separate = false
 
+      # A delim whose raw text was changed isn't where its position says it is.
+      edited = source && source[:node] == :delim && source.key?(:value) &&
+        source[:value] != text
+
+      adjacent = !edited && !state[:edited] && source && source[:pos] &&
+        state[:end] == source[:pos]
+
       if state[:dangling_escape]
         # The previous token ends with a backslash that was at the end of the
         # original input, which means U+FFFD. Complete the escape so that it
@@ -437,21 +500,25 @@ module Crass
         append_separator(string, '/**/'.freeze)
         separate = true
 
+      elsif !adjacent && state[:u_end] && string.bytesize - state[:u_end] < 64 &&
+          text =~ /\A[-+?0-9A-Fa-f]/ && range_fuses?(string, text)
+        # When parsing a `unicode-range` descriptor, browsers would tokenize
+        # this token as part of a Unicode range (like `U+4??`) that started
+        # before it.
+        append_separator(string, '/**/'.freeze)
+        separate = true
+
       elsif (previous && (followers = FUSING_TOKEN_KINDS[previous]) &&
           followers.include?(first)) || (state[:range_tail] &&
           FUSING_TOKEN_KINDS[:unicode_range].include?(first))
 
-        pos    = source && source[:pos]
         signed = (first == :number || first == :dimension ||
           first == :percentage) && text.start_with?('+'.freeze, '-'.freeze)
 
         if previous == '<!'.freeze
           separate = text.start_with?('--'.freeze)
 
-        elsif previous == 'u+'.freeze && text =~ /\A[0-9A-Fa-f?]/
-          separate = true
-
-        elsif (pos && state[:end] == pos) || (signed && !state[:range_tail] &&
+        elsif adjacent || (signed && !state[:range_tail] &&
             (previous == :dimension || previous == :ident || previous == :number))
 
           # Tokens that were adjacent in the original input were already
@@ -467,7 +534,8 @@ module Crass
 
           unless previous == :number && signed
             hack  = prefix.length > 1 && prefix.start_with?('*'.freeze)
-            token = Tokenizer.new(prefix + text, :preserve_hacks => hack).consume
+            token = Tokenizer.new(prefix + text, :preserve_hacks => hack,
+              :unicode_ranges => previous == :unicode_range).consume
 
             separate = !token || token[:raw] != prefix
           end
@@ -487,7 +555,13 @@ module Crass
       state[:end] = pos.is_a?(Integer) && original.is_a?(String) ?
         pos + original.length : nil
 
-      state[:raw] = text
+      state[:raw]    = text
+      state[:edited] = edited
+
+      # Where the last `u` (possibly escaped) that could start a Unicode range
+      # was written (see {range_fuses?}).
+      state[:u_end] = string.bytesize if text.count('Uu\\'.freeze) > 0
+
 
       if last && text.include?('\\'.freeze)
         state[:hex_escape]      = !!(text =~ TRAILING_HEX_ESCAPE)
@@ -546,7 +620,7 @@ module Crass
         ['*', kinds[1]]
       elsif type == :ident && raw == '--'.freeze
         [kinds[0], :dashdash]
-      elsif type == :ident && (raw == 'u'.freeze || raw == 'U'.freeze)
+      elsif type == :ident && (token[:value] == 'u'.freeze || token[:value] == 'U'.freeze)
         [kinds[0], 'u']
       else
         kinds
@@ -581,7 +655,7 @@ module Crass
     end
 
     private_class_method :append_separator, :escape_name,
-      :escape_name_code_points, :string_for,
+      :escape_name_code_points, :range_fuses?, :string_for,
       :stringify_nodes, :stringify_token, :token_kinds, :utf8
 
     # -- Instance Methods ------------------------------------------------------

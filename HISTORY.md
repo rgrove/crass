@@ -6,6 +6,10 @@
 
 - Moderate: Fixed a serialization bug in which `Crass::Parser.stringify` could merge tokens that had been separated by a removed comment or node (for example, serializing `u/**/rl(x)` as `url(x)`). CSS sanitizers built on Crass could be tricked into passing through CSS that a browser would then apply. (GHSA-r354-rvfx-wqvc)
 
+### Fixed
+
+- `U+` or `u+` followed by a hex digit or `?` is no longer tokenized as a `:unicode_range` token by default, which matches the current CSS Syntax spec and browsers. Previously, `u+expression(` was tokenized as a unicode range followed by the function `xpression(` instead of `expression(`. To tokenize unicode ranges when parsing the value of a `unicode-range` descriptor, use the new `:unicode_ranges` option.
+
 ## 1.0.9 (2026-12-01)
 
 ### Security

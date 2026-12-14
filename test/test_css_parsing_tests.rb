@@ -24,7 +24,10 @@ describe 'CSS Parsing Tests' do
       expected = test[1]
 
       it "should parse: #{css.gsub("\n", "\\n").inspect}" do
-        parser = Crass::Parser.new(css)
+        # These tests predate the change in the CSS Syntax spec that limits
+        # unicode-range tokens to the value of a `unicode-range` descriptor,
+        # so they expect unicode-range tokens.
+        parser = Crass::Parser.new(css, :unicode_ranges => true)
         assert_equal(expected, translate_tokens(parser.parse_component_values))
       end
     end
