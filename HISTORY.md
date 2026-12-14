@@ -1,5 +1,11 @@
 # Crass Changelog
 
+## 1.0.10 (unreleased)
+
+### Security
+
+- Moderate: Fixed a serialization bug in which `Crass::Parser.stringify` could merge tokens that had been separated by a removed comment or node (for example, serializing `u/**/rl(x)` as `url(x)`). CSS sanitizers built on Crass could be tricked into passing through CSS that a browser would then apply. (GHSA-r354-rvfx-wqvc)
+
 ## 1.0.9 (2026-12-01)
 
 ### Security

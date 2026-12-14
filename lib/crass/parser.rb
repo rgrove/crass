@@ -28,6 +28,108 @@ module Crass
     # It can be overridden with the `:maximum_depth` option.
     DEFAULT_MAXIMUM_DEPTH = 25
 
+    # Kinds of tokens (see {FUSING_TOKEN_KINDS}) that would fuse with a
+    # preceding ident-like token, such as an ident or a dimension.
+    IDENT_LIKE_FUSING_KINDS = [:bad_url, :cdc, :dimension, :function, :ident,
+      :number, :percentage, :url, '-'].freeze
+
+    # Maps the kind of a token (see {token_kinds}) to the kinds of tokens that
+    # would be tokenized differently if they immediately followed it. This is
+    # based on the table in the "Serialization" section of the CSS Syntax spec,
+    # with additions for tokens that only Crass produces and for `<!--` and
+    # `-->`. A token's kind is its type, except that a `:delim` token's kind is
+    # its raw text.
+    #
+    # For example, the ident `u` followed by the function `rl(` would be
+    # tokenized as the function `url(`, and the delims `/` and `*` would be
+    # tokenized as the start of a comment.
+    #
+    # https://drafts.csswg.org/css-syntax/#serialization
+    FUSING_TOKEN_KINDS = {
+      :at_keyword => IDENT_LIKE_FUSING_KINDS,
+      :dimension  => IDENT_LIKE_FUSING_KINDS,
+      :hash       => IDENT_LIKE_FUSING_KINDS,
+      :ident      => (IDENT_LIKE_FUSING_KINDS + ['(']).freeze,
+      :number     => [:bad_url, :cdc, :dimension, :function, :ident, :number,
+                      :percentage, :url, '%'].freeze,
+
+      # The ident `--` followed by `>` would be tokenized as `-->`.
+      :dashdash   => (IDENT_LIKE_FUSING_KINDS + ['(', '>']).freeze,
+
+      # Browsers tokenize a Unicode range like `U+0-7F` as an ident followed by
+      # numbers and dimensions. Crass would also tokenize a following `?` as
+      # part of the range.
+      :unicode_range => (IDENT_LIKE_FUSING_KINDS + ['%', '(', '?']).freeze,
+
+      # Crass tokenizes `U+` or `u+` followed by a hex digit or `?` as a
+      # Unicode range. See {stringify_token} for the `u+` kind.
+      'u'  => (IDENT_LIKE_FUSING_KINDS + ['(', '+']).freeze,
+      'u+' => [:dimension, :function, :ident, :number, :percentage, '?'].freeze,
+
+      # `<` followed by `!--`, or `<!` followed by `--`, would be tokenized as
+      # `<!--`. See {stringify_token} for the `<!` kind.
+      '<'  => ['!'].freeze,
+      '<!' => [:cdc, :function, :ident].freeze,
+
+      '#' => IDENT_LIKE_FUSING_KINDS,
+      '+' => [:dimension, :number, :percentage].freeze,
+      '-' => IDENT_LIKE_FUSING_KINDS,
+      '.' => [:dimension, :number, :percentage].freeze,
+      '/' => ['*'].freeze,
+      '@' => [:bad_url, :cdc, :function, :ident, :url, '-'].freeze,
+
+      # Crass tokenizes these followed by `=` (or `|` followed by `|`) as a
+      # single match or column token.
+      '$' => ['='].freeze,
+      '^' => ['='].freeze,
+      '|' => ['=', '|'].freeze,
+      '~' => ['='].freeze,
+
+      # With `:preserve_hacks` enabled, Crass tokenizes `*` followed by a name
+      # as a single token (the IE `*` hack).
+      '*' => ['=', :bad_url, :function, :ident, :url].freeze
+    }.freeze
+
+    # Kinds (see {token_kinds}) of a token that can't fuse with anything.
+    NO_TOKEN_KINDS = [nil, nil].freeze
+
+    # Matches a code point that may appear in a name without being escaped.
+    #
+    # https://drafts.csswg.org/css-syntax/#ident-code-point
+    RE_NAME_CODE_POINT = /[-0-9A-Z_a-z\u00b7\u00c0-\u00d6\u00d8-\u00f6\u00f8-\u037d\u037f-\u1fff\u200c\u200d\u203f\u2040\u2070-\u218f\u2c00-\u2fef\u3001-\ud7ff\uf900-\ufdcf\ufdf0-\ufffd\u{10000}-\u{10ffff}]/
+
+    # Maps token types to their kinds (see {token_kinds}) when they don't depend
+    # on anything other than the type.
+    TOKEN_TYPE_KINDS = {
+      :'('           => ['(', nil].freeze,
+      :at_keyword    => [nil, :at_keyword].freeze,
+      :bad_string    => [nil, :bad_string].freeze,
+      :bad_url       => [:bad_url, nil].freeze,
+      :cdc           => [:cdc, nil].freeze,
+      :dimension     => [:dimension, :dimension].freeze,
+      :function      => [:function, nil].freeze,
+      :hash          => [nil, :hash].freeze,
+      :ident         => [:ident, :ident].freeze,
+      :number        => [:number, :number].freeze,
+      :percentage    => [:percentage, nil].freeze,
+      :unicode_range => [:ident, :unicode_range].freeze,
+      :url           => [:url, nil].freeze,
+      :whitespace    => [:whitespace, nil].freeze
+    }.freeze
+
+    # Matches raw CSS text that ends with an unescaped backslash.
+    TRAILING_BACKSLASH = /(?<!\\)(?:\\\\)*\\\z/
+
+    # Matches raw CSS text that ends with a hex escape, like `\72`.
+    TRAILING_HEX_ESCAPE = /(?<!\\)(?:\\\\)*\\[0-9A-Fa-f]{1,6}\z/
+
+    # Allow the lookup tables above to be used from any Ractor.
+    if defined?(Ractor)
+      Ractor.make_shareable(FUSING_TOKEN_KINDS)
+      Ractor.make_shareable(NO_TOKEN_KINDS)
+      Ractor.make_shareable(TOKEN_TYPE_KINDS)
+    end
+
     # -- Class Methods ---------------------------------------------------------
 
     # Parses CSS properties (such as the contents of an HTML element's `style`
@@ -81,52 +183,406 @@ module Crass
     # Converts a node or array of nodes into a CSS string based on their
     # original tokenized input.
     #
+    # An `:at_rule` is serialized from its `:name`, `:prelude`, and `:block`, a
+    # `:simple_block` from its `:start`, `:value`, and `:end`, a `:style_rule`
+    # from its selector's `:tokens` and its `:children`, and any other node
+    # from its `:raw` text or, if it has none, its `:tokens` (for example, a
+    # property is serialized from its `:tokens`, not its `:children`). To
+    # remove a node from the CSS string, remove it from the array that's
+    # serialized.
+    #
+    # If two serialized tokens that weren't adjacent in the original input (for
+    # example, because a comment between them was discarded or excluded, or a
+    # node between them was removed) would be tokenized as something else when
+    # adjacent, an empty comment (`/**/`) is inserted between them. Similarly,
+    # a newline is inserted after a bad string or `\` delim if the newline that
+    # originally followed it was removed. This ensures that the CSS string is
+    # tokenized the same way as the serialized tokens. For example,
+    # `u/**/rl(x)` won't be serialized as the URL `url(x)`.
+    #
+    # One exception: a `url(` function token is only tokenized as a function
+    # when it's followed by a quoted string, so if that string is removed (as
+    # opposed to the entire function), the function will be serialized as a
+    # URL. Remove the entire function instead.
+    #
     # Options:
     #
-    #   * **:exclude_comments** - When `true`, comments will be excluded.
+    #   * **:exclude_comments** - When `true`, comments will be excluded, except
+    #     for any empty comments inserted to keep tokens separate.
     #
     def self.stringify(nodes, options = {})
-      nodes  = [nodes] unless nodes.is_a?(Array)
       string = String.new
+      state  = {}
+
+      stringify_nodes(nodes, options, string, state)
+
+      # A bad string or a `\\` delim at the end still needs the newline that
+      # followed it in the original input (see {stringify_token}).
+      if state[:kind] == :bad_string || state[:kind] == '\\'.freeze
+        append_separator(string, "\n".freeze)
+      end
+
+      string
+    end
+
+    # Appends the given ASCII _separator_ to _string_ in _string_'s encoding.
+    def self.append_separator(string, separator)
+      encoding = string.encoding
+
+      unless encoding.ascii_compatible?
+        # Encodings like UTF-16 would add a byte order mark, so use the byte
+        # order of _string_ instead.
+        target = if encoding == Encoding::UTF_16
+          string.getbyte(0) == 0xFF && string.getbyte(1) == 0xFE ?
+            Encoding::UTF_16LE : Encoding::UTF_16BE
+        elsif encoding == Encoding::UTF_32
+          string.getbyte(0) == 0xFF && string.getbyte(1) == 0xFE ?
+            Encoding::UTF_32LE : Encoding::UTF_32BE
+        else
+          encoding
+        end
+
+        begin
+          separator = separator.encode(target).force_encoding(encoding)
+        rescue EncodingError
+          # There's no converter, so assume the encoding represents ASCII as
+          # ASCII bytes.
+          separator = separator.dup.force_encoding(encoding)
+        end
+      end
+
+      string << separator
+    end
+
+    # Escapes the given _name_ so that it will be tokenized as a single name
+    # with the same value, and returns it.
+    #
+    # https://drafts.csswg.org/cssom/#serialize-an-identifier
+    def self.escape_name(name)
+      original = name
+      name     = utf8(name)
+
+      if name =~ /\A(?:-?[A-Za-z_]|--)[-0-9A-Za-z_]*\z/
+        escaped = name
+      else
+        escaped = escape_name_code_points(name)
+      end
+
+      # Return the name in its original encoding if possible, so that it can
+      # still be combined with other strings in that encoding. A binary name's
+      # bytes were interpreted as UTF-8 (see {utf8}).
+      return escaped if original.encoding == Encoding::UTF_8
+
+      if original.encoding == Encoding::ASCII_8BIT
+        if original.dup.force_encoding(Encoding::UTF_8).valid_encoding?
+          return escaped.dup.force_encoding(Encoding::ASCII_8BIT)
+        end
+      else
+        begin
+          return escaped.encode(original.encoding)
+        rescue EncodingError
+          # Fall through.
+        end
+      end
+
+      # The name can't be represented in its original encoding, so escape
+      # non-ASCII characters to make it compatible with any ASCII-compatible
+      # encoding.
+      escaped.gsub(/[^\u0000-\u007f]/) {|char| "\\#{char.ord.to_s(16)} " }
+    end
+
+    # Escapes the code points in the given UTF-8 _name_ as described in
+    # {escape_name} and returns the result.
+    def self.escape_name_code_points(name)
+      escaped = String.new
+
+      name.each_char.with_index do |char, index|
+        if char == "\u0000"
+          escaped << "\ufffd"
+        elsif char =~ /[\u0001-\u001f\u007f]/ ||
+            (index == 0 && char =~ /[0-9]/) ||
+            (index == 1 && char =~ /[0-9]/ && name[0] == '-')
+          escaped << "\\#{char.ord.to_s(16)} "
+        elsif index == 0 && char == '-' && name.length == 1
+          escaped << '\\-'
+        elsif char =~ RE_NAME_CODE_POINT
+          escaped << char
+        else
+          escaped << '\\' << char
+        end
+      end
+
+      escaped
+    end
+
+    # Returns the String that `string << value` would append to _string_.
+    def self.string_for(string, value)
+      if value.is_a?(String)
+        value
+      elsif value.is_a?(Integer)
+        value.chr(string.encoding)
+      else
+        String.new << value
+      end
+    end
+
+    # Recursively stringifies _nodes_ into _string_. See {stringify}.
+    def self.stringify_nodes(nodes, options, string, state)
+      nodes = [nodes] unless nodes.is_a?(Array)
 
       nodes.each do |node|
         next if node.nil?
 
         case node[:node]
         when :at_rule
-          string << '@'
-          string << node[:name]
-          string << self.stringify(node[:prelude], options)
+          keyword = node[:tokens] && node[:tokens].first
+
+          unless keyword && keyword[:node] == :at_keyword &&
+              keyword[:value] == node[:name]
+
+            keyword = nil
+          end
+
+          name = string_for(string, node[:name])
+
+          stringify_token(string, state, '@' + escape_name(name), nil,
+            :at_keyword, keyword)
+
+          stringify_nodes(node[:prelude], options, string, state)
 
           if node[:block]
-            string << '{' << self.stringify(node[:block], options) << '}'
+            stringify_token(string, state, '{', nil, nil)
+            stringify_nodes(node[:block], options, string, state)
+            stringify_token(string, state, '}', nil, nil)
           else
-            string << ';'
+            stringify_token(string, state, ';', nil, nil)
           end
 
         when :comment
-          string << node[:raw] unless options[:exclude_comments]
+          unless options[:exclude_comments]
+            stringify_token(string, state, node[:raw], nil, nil, node)
+          end
 
         when :simple_block
-          string << node[:start]
-          string << self.stringify(node[:value], options)
-          string << node[:end]
+          opening = node[:tokens] && node[:tokens].first
+          opening = nil unless opening && opening[:raw] == node[:start]
+
+          stringify_token(string, state, node[:start], node[:start], nil, opening)
+          stringify_nodes(node[:value], options, string, state)
+          stringify_token(string, state, node[:end], nil, nil)
 
         when :style_rule
-          string << self.stringify(node[:selector][:tokens], options)
-          string << '{' << self.stringify(node[:children], options) << '}'
+          stringify_nodes(node[:selector][:tokens], options, string, state)
+          stringify_token(string, state, '{', nil, nil)
+          stringify_nodes(node[:children], options, string, state)
+          stringify_token(string, state, '}', nil, nil)
 
         else
           if node.key?(:raw)
-            string << node[:raw]
+            raw = node[:raw]
+            raw = string_for(string, raw) unless raw.is_a?(String)
+
+            text        = utf8(raw)
+            first, last = token_kinds(node, text)
+
+            stringify_token(string, state, raw, first, last, node, text)
           elsif node.key?(:tokens)
-            string << self.stringify(node[:tokens], options)
+            stringify_nodes(node[:tokens], options, string, state)
           end
         end
       end
-
-      string
     end
+
+    # Appends the given _raw_ CSS for a single token to _string_, preceded by
+    # an empty comment (or a newline) if it would otherwise fuse with the
+    # previous token appended to _string_. _first_ and _last_ are the token's
+    # kinds (see {token_kinds}), _source_ is the token's original token (with
+    # `:pos` and `:raw` properties), if known, and _text_ is _raw_ as valid
+    # UTF-8, if already known. _state_ tracks the previous token.
+    def self.stringify_token(string, state, raw, first, last, source = nil,
+        text = nil)
+
+      raw = string_for(string, raw) unless raw.is_a?(String)
+
+      # A token with no raw text is treated as if it had been removed.
+      return if raw.empty?
+
+      text     ||= utf8(raw)
+      previous = state[:kind]
+      separate = false
+
+      if state[:dangling_escape]
+        # The previous token ends with a backslash that was at the end of the
+        # original input, which means U+FFFD. Complete the escape so that it
+        # doesn't escape the start of this token.
+        append_separator(string, 'fffd '.freeze)
+        state[:raw] += 'fffd '.freeze
+      end
+
+      if previous == :bad_string || previous == '\\'.freeze
+        # A bad string or a `\` delim is followed by a newline in the original
+        # input. Without the newline, the token would continue into whatever
+        # follows it, and an empty comment wouldn't help.
+        unless text.start_with?("\n".freeze)
+          append_separator(string, "\n".freeze)
+          separate = true
+        end
+
+      elsif first.nil?
+        # This token can't fuse with a preceding token.
+
+      elsif state[:hex_escape] && first == :whitespace
+        # The previous token ends in a hex escape, which would consume a
+        # single whitespace character that follows it.
+        append_separator(string, '/**/'.freeze)
+        separate = true
+
+      elsif (previous && (followers = FUSING_TOKEN_KINDS[previous]) &&
+          followers.include?(first)) || (state[:range_tail] &&
+          FUSING_TOKEN_KINDS[:unicode_range].include?(first))
+
+        pos    = source && source[:pos]
+        signed = (first == :number || first == :dimension ||
+          first == :percentage) && text.start_with?('+'.freeze, '-'.freeze)
+
+        if previous == '<!'.freeze
+          separate = text.start_with?('--'.freeze)
+
+        elsif previous == 'u+'.freeze && text =~ /\A[0-9A-Fa-f?]/
+          separate = true
+
+        elsif (pos && state[:end] == pos) || (signed && !state[:range_tail] &&
+            (previous == :dimension || previous == :ident || previous == :number))
+
+          # Tokens that were adjacent in the original input were already
+          # tokenized as they appear, so they don't need to be separated.
+          # Their raw text is checked too, in case they came from different
+          # inputs whose positions happen to line up.
+          #
+          # A name or number followed by a signed number can only fuse in a few
+          # cases (like `1e` followed by `+2`, or `n` followed by `-1`), which
+          # the same check catches even if they weren't adjacent. A number
+          # can't absorb a signed number at all, so that's skipped.
+          prefix = state[:raw]
+
+          unless previous == :number && signed
+            hack  = prefix.length > 1 && prefix.start_with?('*'.freeze)
+            token = Tokenizer.new(prefix + text, :preserve_hacks => hack).consume
+
+            separate = !token || token[:raw] != prefix
+          end
+
+        else
+          separate = true
+        end
+
+        append_separator(string, '/**/'.freeze) if separate
+      end
+
+      string << raw
+
+      pos      = source && source[:pos]
+      original = source && source[:raw]
+
+      state[:end] = pos.is_a?(Integer) && original.is_a?(String) ?
+        pos + original.length : nil
+
+      state[:raw] = text
+
+      if last && text.include?('\\'.freeze)
+        state[:hex_escape]      = !!(text =~ TRAILING_HEX_ESCAPE)
+        state[:dangling_escape] = last != '\\'.freeze && !!(text =~ TRAILING_BACKSLASH)
+      else
+        state[:hex_escape] = state[:dangling_escape] = false
+      end
+
+      # Browsers tokenize the end of a Unicode range (like `u+abc`) and any
+      # names, numbers, or `-` delims that immediately follow it as a single
+      # ident or number, which may fuse with later tokens differently than the
+      # last of these tokens would on its own.
+      state[:range_tail] = last == :unicode_range || (state[:range_tail] &&
+        !separate && (first == :dimension || first == :ident ||
+        first == :number || first == '-'.freeze))
+
+      # A `!` that immediately follows a `<` could form `<!--`, and a `+` that
+      # immediately follows a `u` could form a Unicode range.
+      state[:kind] = if separate
+        last
+      elsif last == '!'.freeze && previous == '<'.freeze
+        '<!'.freeze
+      elsif last == '+'.freeze && previous == 'u'.freeze
+        'u+'.freeze
+      else
+        last
+      end
+    end
+
+    # Returns the kinds (see {FUSING_TOKEN_KINDS}) of the given _token_, whose
+    # raw text is _raw_ (as valid UTF-8), as a two-element array. The first
+    # element is the kind that determines whether the token fuses with a
+    # preceding token, and the second is the kind that determines whether it
+    # fuses with a following token. Either may be `nil` if the token can't fuse
+    # in that direction.
+    def self.token_kinds(token, raw)
+      type = token[:node]
+
+      kinds = case type
+      when :column, :dash_match, :delim, :include_match, :prefix_match,
+          :substring_match, :suffix_match
+        # A delim's kind is its raw text. Browsers tokenize the others as a
+        # pair of delims, like `|` and `=`. The first delim matters because `/`
+        # followed by `*=` would start a comment.
+        [raw[0], raw[-1]]
+
+      else
+        TOKEN_TYPE_KINDS[type] || NO_TOKEN_KINDS
+      end
+
+      if type != :delim && raw.start_with?('*'.freeze)
+        # With `:preserve_hacks` enabled, the IE `*` hack (like `*color`) is
+        # tokenized as a single token whose raw text includes the `*`, but
+        # browsers tokenize the `*` as a separate delim, which would start a
+        # comment if it followed a `/`.
+        ['*', kinds[1]]
+      elsif type == :ident && raw == '--'.freeze
+        [kinds[0], :dashdash]
+      elsif type == :ident && (raw == 'u'.freeze || raw == 'U'.freeze)
+        [kinds[0], 'u']
+      else
+        kinds
+      end
+    end
+
+    # Returns _string_ as valid UTF-8 so that it can be inspected safely. A
+    # binary string's bytes (or the bytes of a string that can't be converted
+    # to UTF-8) are interpreted as UTF-8, and invalid bytes are replaced with
+    # U+FFFD.
+    def self.utf8(string)
+      return string if string.encoding == Encoding::UTF_8 && string.valid_encoding?
+
+      begin
+        if string.encoding == Encoding::UTF_8 ||
+            string.encoding == Encoding::ASCII_8BIT
+
+          string = string.dup.force_encoding(Encoding::UTF_8)
+        else
+          string = string.encode(Encoding::UTF_8, :invalid => :replace,
+            :undef => :replace)
+        end
+      rescue EncodingError
+        # There's no converter to UTF-8, so interpret the bytes as UTF-8.
+        string = string.dup.force_encoding(Encoding::UTF_8)
+      end
+
+      return string if string.valid_encoding?
+
+      string.encode(Encoding::UTF_16LE, :invalid => :replace,
+        :undef => :replace).encode(Encoding::UTF_8)
+    end
+
+    private_class_method :append_separator, :escape_name,
+      :escape_name_code_points, :string_for,
+      :stringify_nodes, :stringify_token, :token_kinds, :utf8
 
     # -- Instance Methods ------------------------------------------------------
 
