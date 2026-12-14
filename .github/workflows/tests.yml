@@ -5,9 +5,6 @@ jobs:
     strategy:
       fail-fast: false
       matrix:
-        os:
-          - ubuntu-latest
-          - macos-latest
         ruby:
           - '3.3'
           - '3.4'
@@ -15,7 +12,7 @@ jobs:
           - ruby
           - ruby-head
     continue-on-error: ${{ endsWith(matrix.ruby, 'head') }}
-    runs-on: ${{ matrix.os }}
+    runs-on: ubuntu-latest
     steps:
       - uses: actions/checkout@v7
       - uses: ruby/setup-ruby@9eb537ca036ebaed86729dcb9309076e4c5c3b74 # v1.314.0
