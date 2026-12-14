@@ -1,6 +1,6 @@
 # Crass Changelog
 
-## 1.0.10 (unreleased)
+## 1.0.10 (2026-12-14)
 
 ### Security
 
